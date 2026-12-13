@@ -87,11 +87,12 @@ app.post("/checkout", async (req, reply) => {
   let total = 0;
   for (let i of res.rows) {
     let item = parsed.data.items.find((l) => l.menuItemId == i.id);
+    if (!itemPriceMap.has(i.id)) {
+      itemPriceMap.set(i.id, item?.quantity ?? 0)
+    }
     if (i.stock <= 0 || !item) {
       total = 0;
-      if (!itemPriceMap.has(i.id)) {
-        itemPriceMap.set(i.id, item?.quantity ?? 0)
-      }
+
       return reply.code(400).send({ error: `${i.name} is not in stock` });
     }
     total = total + Number(item.quantity) * Number(i.price_minor);
@@ -138,10 +139,10 @@ async function orderPaymentTxn(
     ],
   );
 
-  const orderId = orderInsert.rows[0]
+  const orderId = orderInsert.rows[0].id
 
   for (let d of data.items) {
-    client.query(
+    await client.query(
       `
         INSERT INTO order_items (order_id, menu_item_id, quantity, unit_price_minor)
         VALUES($1, $2, $3, $4)
@@ -150,13 +151,13 @@ async function orderPaymentTxn(
     );
   }
 
-  client.query(
+  await client.query(
     `
 
-    INSET INTO payments (order_id, reference, provider_txn_id, amount_minor)
-    VALUES($1, $2, $3, $4)
+    INSERT INTO payments (order_id, reference, provider_txn_id, amount_minor, currency)
+    VALUES($1, $2, $3, $4, $5)
     `, [
-      orderId,ref,providerRef, total
+      orderId,ref,providerRef, total, "NGN"
     ]
   )
 }
