@@ -5,30 +5,35 @@
  * Yours:    every route marked TODO(you). They return 501 until you build them,
  *           so the rest of the system still runs.
  */
-import Fastify, { type FastifyReply } from 'fastify';
-import { z } from 'zod';
-import { config } from '../lib/config.js';
-import { pool, withTx } from '../lib/db.js';
-import { createLogger } from '../lib/logger.js';
-import { MenuItem } from '../lib/types.js';
+import Fastify, { type FastifyReply } from "fastify";
+import { z } from "zod";
+import { config } from "../lib/config.js";
+import { pool, withTx } from "../lib/db.js";
+import { createLogger } from "../lib/logger.js";
+import { MenuItem } from "../lib/types.js";
+import pg from "pg";
 
-const log = createLogger('api');
+const log = createLogger("api");
 const app = Fastify({ logger: false });
 
 // Keep the raw body as a string: you need the exact bytes to verify webhook signatures.
-app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
-  try {
-    (req as any).rawBody = body;
-    done(null, body ? JSON.parse(body as string) : {});
-  } catch (err) {
-    done(err as Error, undefined);
-  }
-});
+app.addContentTypeParser(
+  "application/json",
+  { parseAs: "string" },
+  (req, body, done) => {
+    try {
+      (req as any).rawBody = body;
+      done(null, body ? JSON.parse(body as string) : {});
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  },
+);
 
 const notYet = (reply: FastifyReply, milestone: string) =>
   reply.code(501).send({ error: `not implemented yet (${milestone})` });
 
-app.get('/health', async () => ({ ok: true, instance: config.instanceId }));
+app.get("/health", async () => ({ ok: true, instance: config.instanceId }));
 
 // ---------------------------------------------------------------------------
 // Milestone 1: payments
@@ -37,7 +42,14 @@ app.get('/health', async () => ({ ok: true, instance: config.instanceId }));
 const CheckoutBody = z.object({
   customerId: z.number().int(),
   restaurantId: z.number().int(),
-  items: z.array(z.object({ menuItemId: z.number().int(), quantity: z.number().int().positive() })).min(1),
+  items: z
+    .array(
+      z.object({
+        menuItemId: z.number().int(),
+        quantity: z.number().int().positive(),
+      }),
+    )
+    .min(1),
   deliveryPoint: z.object({ lat: z.number(), lng: z.number() }),
 });
 
@@ -57,45 +69,65 @@ const CheckoutBody = z.object({
  *  5. Save provider_txn_id and return the checkout URL.
  */
 
-app.post('/checkout', async (req, reply) => {
+app.post("/checkout", async (req, reply) => {
   const parsed = CheckoutBody.safeParse(req.body);
-  if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+  if (!parsed.success)
+    return reply.code(400).send({ error: parsed.error.flatten() });
   if (!req.headers["idempotency-key"]) {
-      return reply.code(400).send({error: "Idempotency-Key required"})
+    return reply.code(400).send({ error: "Idempotency-Key required" });
   }
   const menuItems = [...new Set(parsed.data.items.map((i) => i.menuItemId))];
 
-  const res = await pool.query<MenuItem>('SELECT * from menu_items where id = ANY($1)', [menuItems])
-  let total = 0
+  const res = await pool.query<MenuItem>(
+    "SELECT * from menu_items where id = ANY($1)",
+    [menuItems],
+  );
+  let total = 0;
   for (let i of res.rows) {
-    let item = parsed.data.items.find((l) => l.menuItemId == i.id)
-    if (i.stock > 0 || !item) {
-      total = 0
-      return reply.code(400).send({error: `${i.name} is not in stock`})
+    let item = parsed.data.items.find((l) => l.menuItemId == i.id);
+    if (i.stock <= 0 || !item) {
+      total = 0;
+      return reply.code(400).send({ error: `${i.name} is not in stock` });
     }
-    total  = total + (Number(item.quantity) * Number(i.price_minor))
+    total = total + Number(item.quantity) * Number(i.price_minor);
   }
 
+  const expiryTime = new Date(new Date().getTime() + 15 * 60_000);
 
-  const expiryTime = new Date(new Date().getTime() + 15 * 60_000)
+  const txn = await withTx((client) =>
+    orderPaymentTxn(
+      client,
+      parsed.data,
+      expiryTime,
+      total,
+      req.headers["idempotency-key"] as string,
+    ),
+  );
 
- const txn = await withTx(()=> orderPaymentTxn(parsed.data, expiryTime, total, req.headers["idempotency-key"]))
-
-
-
-  return reply.code(201).send({success: true})
+  return reply.code(201).send({ success: true });
 });
 
-async function orderPaymentTxn(data, expiryTime, total, idempotency_key) {
-  const insertRes = await pool.query(
+async function orderPaymentTxn(
+  client: pg.PoolClient,
+  data: z.infer<typeof CheckoutBody>,
+  expiryTime: Date,
+  total: number,
+  idempotency_key: string,
+) {
+  const insertRes = await client.query(
     `INSERT INTO orders (customer_id, restaurant_id, status, total_minor, delivery_point, idempotency_key, expires_at)
       VALUES($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($5, $6), 4326)::geography, $7, $8) RETURNING id`,
-    [data.customerId,
-    data.restaurantId, "pending_payment", total,
-      data.deliveryPoint.lng, data.deliveryPoint.lat,
-      idempotency_key
-    , expiryTime]);
-
+    [
+      data.customerId,
+      data.restaurantId,
+      "pending_payment",
+      total,
+      data.deliveryPoint.lng,
+      data.deliveryPoint.lat,
+      idempotency_key,
+      expiryTime,
+    ],
+  );
 }
 
 /**
@@ -108,8 +140,8 @@ async function orderPaymentTxn(data, expiryTime, total, idempotency_key) {
  *     ... ON CONFLICT (provider_event_id) DO NOTHING
  *  3. Return 200 only AFTER that insert commits. No business logic here.
  */
-app.post('/webhooks/payments', async (_req, reply) => {
-  return notYet(reply, 'Milestone 1: webhook handler');
+app.post("/webhooks/payments", async (_req, reply) => {
+  return notYet(reply, "Milestone 1: webhook handler");
 });
 
 /**
@@ -118,8 +150,8 @@ app.post('/webhooks/payments', async (_req, reply) => {
  * TODO(you): look up the payment, call GET {PROVIDER_URL}/transaction/verify/:reference,
  * and if it succeeded, run the SAME handler the worker uses. Return the order status.
  */
-app.post('/orders/:id/verify', async (_req, reply) => {
-  return notYet(reply, 'Milestone 1: verify on return');
+app.post("/orders/:id/verify", async (_req, reply) => {
+  return notYet(reply, "Milestone 1: verify on return");
 });
 
 // ---------------------------------------------------------------------------
@@ -135,9 +167,12 @@ app.post('/orders/:id/verify', async (_req, reply) => {
  *   { delay: prepTime - typicalRiderEta, jobId: `dispatch:${orderId}` })
  * Why does a fixed jobId matter?
  */
-app.post('/restaurants/:restaurantId/orders/:orderId/accept', async (_req, reply) => {
-  return notYet(reply, 'Milestone 3: restaurant accepts');
-});
+app.post(
+  "/restaurants/:restaurantId/orders/:orderId/accept",
+  async (_req, reply) => {
+    return notYet(reply, "Milestone 3: restaurant accepts");
+  },
+);
 
 /**
  * POST /dispatch/offers/:orderId/accept   body: { riderId }
@@ -149,8 +184,8 @@ app.post('/restaurants/:restaurantId/orders/:orderId/accept', async (_req, reply
  * Both must affect exactly 1 row, otherwise roll back and return 409 'already taken'.
  * Prove it with: npm run race:accept -- <orderId>
  */
-app.post('/dispatch/offers/:orderId/accept', async (_req, reply) => {
-  return notYet(reply, 'Milestone 3: atomic accept');
+app.post("/dispatch/offers/:orderId/accept", async (_req, reply) => {
+  return notYet(reply, "Milestone 3: atomic accept");
 });
 
 // ---------------------------------------------------------------------------
@@ -165,26 +200,38 @@ app.post('/dispatch/offers/:orderId/accept', async (_req, reply) => {
  *  - keep availability separate (keys.menuUnavailable), merged on every read
  *  - single-flight concurrent misses so a stampede becomes 1 DB query per instance
  */
-app.get<{ Params: { id: string } }>('/restaurants/:id/menu', async (req, reply) => {
-  const id = Number(req.params.id);
-  const { rows: [restaurant] } = await pool.query('SELECT id, name, is_open FROM restaurants WHERE id = $1', [id]);
-  if (!restaurant) return reply.code(404).send({ error: 'restaurant not found' });
-  const { rows: items } = await pool.query(
-    `SELECT id, name, price_minor, available AND (stock IS NULL OR stock > 0) AS available
+app.get<{ Params: { id: string } }>(
+  "/restaurants/:id/menu",
+  async (req, reply) => {
+    const id = Number(req.params.id);
+    const {
+      rows: [restaurant],
+    } = await pool.query(
+      "SELECT id, name, is_open FROM restaurants WHERE id = $1",
+      [id],
+    );
+    if (!restaurant)
+      return reply.code(404).send({ error: "restaurant not found" });
+    const { rows: items } = await pool.query(
+      `SELECT id, name, price_minor, available AND (stock IS NULL OR stock > 0) AS available
      FROM menu_items WHERE restaurant_id = $1 ORDER BY id`,
-    [id],
-  );
-  return { restaurant, items };
-});
+      [id],
+    );
+    return { restaurant, items };
+  },
+);
 
 /**
  * POST /restaurants/:restaurantId/menu/:itemId/availability   body: { available }
  * TODO(you, Milestone 5): update Postgres, then the Redis availability set, then push an
  * event so customers viewing the menu see the item grey out within seconds.
  */
-app.post('/restaurants/:restaurantId/menu/:itemId/availability', async (_req, reply) => {
-  return notYet(reply, 'Milestone 5: out of stock');
-});
+app.post(
+  "/restaurants/:restaurantId/menu/:itemId/availability",
+  async (_req, reply) => {
+    return notYet(reply, "Milestone 5: out of stock");
+  },
+);
 
-await app.listen({ port: config.port, host: '0.0.0.0' });
+await app.listen({ port: config.port, host: "0.0.0.0" });
 log.info(`api listening on :${config.port}`);
