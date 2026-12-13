@@ -1,0 +1,42 @@
+{
+  "name": "delivery-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A mini food-delivery backend for practising payments, dispatch, real-time tracking, caching and resilience.",
+  "scripts": {
+    "migrate": "tsx scripts/migrate.ts",
+    "seed": "tsx scripts/seed.ts",
+    "seed:orders": "tsx scripts/seed-orders.ts",
+    "start:api": "tsx src/api/server.ts",
+    "start:worker": "tsx src/worker/index.ts",
+    "start:dispatch": "tsx src/dispatch/index.ts",
+    "start:gateway": "tsx src/gateway/server.ts",
+    "start:fake-provider": "tsx src/fakes/payment-provider.ts",
+    "start:fake-maps": "tsx src/fakes/maps.ts",
+    "sim:riders": "tsx src/sim/riders.ts",
+    "sim:restaurant": "tsx src/sim/restaurant.ts",
+    "sim:watch": "tsx src/sim/watch-order.ts",
+    "orders": "tsx scripts/place-orders.ts",
+    "chaos": "tsx scripts/chaos.ts",
+    "race:accept": "tsx scripts/race-accept.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "bullmq": "^5.34.0",
+    "fastify": "^5.2.0",
+    "ioredis": "^5.4.2",
+    "pg": "^8.13.1",
+    "pino": "^9.6.0",
+    "tsx": "^4.19.2",
+    "ulid": "^2.3.0",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "@types/pg": "^8.11.10",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.3"
+  }
+}

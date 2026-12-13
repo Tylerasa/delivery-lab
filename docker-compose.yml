@@ -1,0 +1,98 @@
+x-app: &app
+  build: .
+  restart: unless-stopped
+  volumes:
+    - ./src:/app/src
+    - ./scripts:/app/scripts
+    - ./db:/app/db
+  environment: &env
+    DATABASE_URL: postgres://lab:lab@postgres:5432/lab
+    REDIS_URL: redis://redis:6379
+    PROVIDER_URL: http://fake-provider:4000
+    PROVIDER_SECRET: whsec_dev_only
+    WEBHOOK_URL: http://api:3000/webhooks/payments
+    MAPS_URL: http://fake-maps:4001
+    API_URL: http://api:3000
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: lab
+      POSTGRES_DB: lab
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lab"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  # Runs migrations, then the HTTP API
+  api:
+    <<: *app
+    command: sh -c "npm run migrate && npm run start:api"
+    ports: ["3000:3000"]
+
+  # Payment worker + reconciliation job + outbox relay
+  worker:
+    <<: *app
+    command: npm run start:worker
+    depends_on: [api]
+
+  # BullMQ dispatch worker (rider assignment)
+  dispatch:
+    <<: *app
+    command: npm run start:dispatch
+    depends_on: [api]
+
+  # Two WebSocket gateway instances: rider on A, customer on B
+  gateway-a:
+    <<: *app
+    command: npm run start:gateway
+    environment:
+      <<: *env
+      INSTANCE_ID: gateway-a
+      PORT: "3100"
+
+  gateway-b:
+    <<: *app
+    command: npm run start:gateway
+    environment:
+      <<: *env
+      INSTANCE_ID: gateway-b
+      PORT: "3100"
+
+  # Load balancer in front of the gateways (ws://localhost:8080)
+  nginx:
+    image: nginx:1.27-alpine
+    volumes: [./nginx/nginx.conf:/etc/nginx/nginx.conf:ro]
+    ports: ["8080:8080"]
+    depends_on: [gateway-a, gateway-b]
+
+  # Fakes you control: drop/duplicate webhooks, slow maps, 429s
+  fake-provider:
+    <<: *app
+    command: npm run start:fake-provider
+    ports: ["4000:4000"]
+
+  fake-maps:
+    <<: *app
+    command: npm run start:fake-maps
+    ports: ["4001:4001"]
+
+volumes:
+  pgdata:
