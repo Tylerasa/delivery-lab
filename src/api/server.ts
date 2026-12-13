@@ -77,7 +77,7 @@ app.post("/checkout", async (req, reply) => {
   if (!req.headers["idempotency-key"]) {
     return reply.code(400).send({ error: "Idempotency-Key required" });
   }
-  const itemPriceMap= new Map<number, number>()
+  const itemPriceMap = new Map<number, number>();
   const menuItems = [...new Set(parsed.data.items.map((i) => i.menuItemId))];
 
   const res = await pool.query<MenuItem>(
@@ -88,14 +88,16 @@ app.post("/checkout", async (req, reply) => {
   for (let i of res.rows) {
     let item = parsed.data.items.find((l) => l.menuItemId == i.id);
     if (!itemPriceMap.has(i.id)) {
-      itemPriceMap.set(i.id, item?.quantity ?? 0)
+      itemPriceMap.set(i.id, i.price_minor ?? 0);
     }
-    if (i.stock <= 0 || !item) {
+    const soldOut =
+      !i.available || (i.stock !== null && i.stock < Number(item?.quantity));
+    if (soldOut) {
       total = 0;
 
       return reply.code(400).send({ error: `${i.name} is not in stock` });
     }
-    total = total + Number(item.quantity) * Number(i.price_minor);
+    total = total + Number(item?.quantity) * Number(i.price_minor);
   }
 
   const expiryTime = new Date(new Date().getTime() + 15 * 60_000);
@@ -107,7 +109,7 @@ app.post("/checkout", async (req, reply) => {
       expiryTime,
       total,
       req.headers["idempotency-key"] as string,
-      itemPriceMap
+      itemPriceMap,
     ),
   );
 
@@ -120,10 +122,10 @@ async function orderPaymentTxn(
   expiryTime: Date,
   total: number,
   idempotency_key: string,
-  itemPriceMap
+  itemPriceMap,
 ) {
-  const ref = opchcuid("ref", 7)
-  const providerRef = opchcuid("pro", 7)
+  const ref = opchcuid("ref", 7);
+  const providerRef = opchcuid("pro", 7);
   const orderInsert = await client.query(
     `INSERT INTO orders (customer_id, restaurant_id, status, total_minor, delivery_point, idempotency_key, expires_at)
       VALUES($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($5, $6), 4326)::geography, $7, $8) RETURNING id`,
@@ -139,7 +141,7 @@ async function orderPaymentTxn(
     ],
   );
 
-  const orderId = orderInsert.rows[0].id
+  const orderId = orderInsert.rows[0].id;
 
   for (let d of data.items) {
     await client.query(
@@ -147,7 +149,7 @@ async function orderPaymentTxn(
         INSERT INTO order_items (order_id, menu_item_id, quantity, unit_price_minor)
         VALUES($1, $2, $3, $4)
       `,
-     [ orderId, d.menuItemId,d.quantity, itemPriceMap.get(d.menuItemId)],
+      [orderId, d.menuItemId, d.quantity, itemPriceMap.get(d.menuItemId)],
     );
   }
 
@@ -156,10 +158,9 @@ async function orderPaymentTxn(
 
     INSERT INTO payments (order_id, reference, provider_txn_id, amount_minor, currency)
     VALUES($1, $2, $3, $4, $5)
-    `, [
-      orderId,ref,providerRef, total, "NGN"
-    ]
-  )
+    `,
+    [orderId, ref, providerRef, total, "NGN"],
+  );
 }
 
 /**
