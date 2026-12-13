@@ -116,7 +116,7 @@ app.post("/checkout", async (req, reply) => {
 
   const expiryTime = new Date(new Date().getTime() + 15 * 60_000);
 
-  const txn = await withTx((client) =>
+  const {reference} = await withTx((client) =>
     orderPaymentTxn(
       client,
       parsed.data,
@@ -126,6 +126,17 @@ app.post("/checkout", async (req, reply) => {
       itemPriceMap,
     ),
   );
+
+  const payRes = await fetch(`${config.providerUrl}/transaction/initialize`, {
+    reference,
+    amount: total
+  })
+  const { id, checkout_url } = await res.json();
+
+  await pool.query(`
+UPDATE payments SET provider_txn_id= $1 where reference = $2
+    `, [id, reference])
+
 
   return reply.code(201).send({ success: true });
 });
@@ -175,6 +186,7 @@ async function orderPaymentTxn(
     `,
     [orderId, ref, providerRef, total, "NGN"],
   );
+  return {orderId,ref}
 }
 
 /**
