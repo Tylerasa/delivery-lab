@@ -72,17 +72,31 @@ const CheckoutBody = z.object({
 
 app.post("/checkout", async (req, reply) => {
   const parsed = CheckoutBody.safeParse(req.body);
+  const idempotencyKey = req.headers["idempotency-key"];
   if (!parsed.success)
     return reply.code(400).send({ error: parsed.error.flatten() });
-  if (!req.headers["idempotency-key"]) {
+  if (!idempotencyKey) {
     return reply.code(400).send({ error: "Idempotency-Key required" });
+  } else if (idempotencyKey) {
+    const checkIdempotencyKey = await pool.query(
+      `SELECT id from orders where idempotency_key = $1;`,
+      [idempotencyKey],
+    );
+    if (checkIdempotencyKey.rows.length > 0)
+      return reply
+        .code(400)
+        .send({
+          error: "Idempotency-Key already exists",
+          orderId: checkIdempotencyKey.rows[0].id,
+          reference: checkIdempotencyKey.rows[0].reference,
+        });
   }
   const itemPriceMap = new Map<number, number>();
   const menuItems = [...new Set(parsed.data.items.map((i) => i.menuItemId))];
 
   const res = await pool.query<MenuItem>(
-    "SELECT * from menu_items where id = ANY($1)",
-    [menuItems],
+    "SELECT * from menu_items where id = ANY($1) AND restaurant_id =  $2",
+    [menuItems, parsed.data.restaurantId],
   );
   let total = 0;
   for (let i of res.rows) {
