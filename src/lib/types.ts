@@ -1,9 +1,9 @@
 export type MenuItem = {
-  id: Number,
-  restaurant_id: Number,
-  name: String,
-  price_minor: Number,
+  id: number,
+  restaurant_id: number,
+  name:  string,
+  price_minor: number,
   stock: any,
-  available: Boolean,
+  available: boolean,
   updated_at: Date
 }

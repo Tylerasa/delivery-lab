@@ -79,7 +79,7 @@ app.post('/checkout', async (req, reply) => {
 
   const expiryTime = new Date(new Date().getTime() + 15 * 60_000)
 
-  withTx(orderPaymentTxn, expiryTime, total, req.headers["idempotency-key"])
+ const txn = await withTx(()=> orderPaymentTxn(parsed.data, expiryTime, total, req.headers["idempotency-key"]))
 
 
 
@@ -89,8 +89,11 @@ app.post('/checkout', async (req, reply) => {
 async function orderPaymentTxn(data, expiryTime, total, idempotency_key) {
   const insertRes = await pool.query(
     `INSERT INTO orders (customer_id, restaurant_id, status, total_minor, delivery_point, idempotency_key, expires_at)
-      VALUES($1, $2, $3, $4, $5, $6, $7)`, [data.customerId, data.restaurantId, "pending_payment", total,
-    ST_SetSRID(ST_MakePoint(data.deliveryPoint.lng, data.deliveryPoint.lat)),idempotency_key
+      VALUES($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($5, $6), 4326)::geography, $7, $8) RETURNING id`,
+    [data.customerId,
+    data.restaurantId, "pending_payment", total,
+      data.deliveryPoint.lng, data.deliveryPoint.lat,
+      idempotency_key
     , expiryTime]);
 
 }
