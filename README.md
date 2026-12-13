@@ -23,7 +23,7 @@ curl localhost:3000/health
 | `fake-provider` | :4000 | payments, webhooks, chaos |
 | `fake-maps` | :4001 | road ETAs, latency, 429s, a bill |
 
-Code lives in `src/`, mounted into the containers. After editing, `docker compose restart api` (or whichever service).
+Code lives in `src/`. Run `docker compose up --watch` (or press `w` in a running `docker compose up`) and edits are synced into the containers, restarting only the services that use the changed files. Without watch, the containers run the code baked into the image: `docker compose up --build` to pick up changes.
 
 ## The two fakes are the point
 

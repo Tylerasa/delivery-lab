@@ -1,10 +1,19 @@
+# `docker compose up --watch` syncs edits into the containers and restarts only
+# the services that use the changed code. A package.json change rebuilds the image.
+x-watch-lib: &watch-lib
+  action: sync+restart
+  path: ./src/lib
+  target: /app/src/lib
+x-watch-deps: &watch-deps
+  action: rebuild
+  path: package.json
+x-watch-lock: &watch-lock
+  action: rebuild
+  path: package-lock.json
+
 x-app: &app
   build: .
   restart: unless-stopped
-  volumes:
-    - ./src:/app/src
-    - ./scripts:/app/scripts
-    - ./db:/app/db
   environment: &env
     DATABASE_URL: postgres://lab:lab@postgres:5432/lab
     REDIS_URL: redis://redis:6379
@@ -46,18 +55,48 @@ services:
     <<: *app
     command: sh -c "npm run migrate && npm run start:api"
     ports: ["3000:3000"]
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/api
+          target: /app/src/api
+        - action: sync+restart
+          path: ./db
+          target: /app/db
+        - action: sync+restart
+          path: ./scripts
+          target: /app/scripts
+        - *watch-lib
+        - *watch-deps
+        - *watch-lock
 
   # Payment worker + reconciliation job + outbox relay
   worker:
     <<: *app
     command: npm run start:worker
     depends_on: [api]
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/worker
+          target: /app/src/worker
+        - *watch-lib
+        - *watch-deps
+        - *watch-lock
 
   # BullMQ dispatch worker (rider assignment)
   dispatch:
     <<: *app
     command: npm run start:dispatch
     depends_on: [api]
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/dispatch
+          target: /app/src/dispatch
+        - *watch-lib
+        - *watch-deps
+        - *watch-lock
 
   # Two WebSocket gateway instances: rider on A, customer on B
   gateway-a:
@@ -67,6 +106,14 @@ services:
       <<: *env
       INSTANCE_ID: gateway-a
       PORT: "3100"
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/gateway
+          target: /app/src/gateway
+        - *watch-lib
+        - *watch-deps
+        - *watch-lock
 
   gateway-b:
     <<: *app
@@ -75,6 +122,14 @@ services:
       <<: *env
       INSTANCE_ID: gateway-b
       PORT: "3100"
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/gateway
+          target: /app/src/gateway
+        - *watch-lib
+        - *watch-deps
+        - *watch-lock
 
   # Load balancer in front of the gateways (ws://localhost:8080)
   nginx:
@@ -88,11 +143,27 @@ services:
     <<: *app
     command: npm run start:fake-provider
     ports: ["4000:4000"]
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/fakes
+          target: /app/src/fakes
+        - *watch-lib
+        - *watch-deps
+        - *watch-lock
 
   fake-maps:
     <<: *app
     command: npm run start:fake-maps
     ports: ["4001:4001"]
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src/fakes
+          target: /app/src/fakes
+        - *watch-lib
+        - *watch-deps
+        - *watch-lock
 
 volumes:
   pgdata:

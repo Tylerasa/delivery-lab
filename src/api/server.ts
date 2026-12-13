@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { config } from '../lib/config.js';
 import { pool } from '../lib/db.js';
 import { createLogger } from '../lib/logger.js';
+import { MenuItem } from '../lib/types.js';
 
 const log = createLogger('api');
 const app = Fastify({ logger: false });
@@ -55,10 +56,35 @@ const CheckoutBody = z.object({
  *     Never make that network call inside the transaction. Why?
  *  5. Save provider_txn_id and return the checkout URL.
  */
+
 app.post('/checkout', async (req, reply) => {
   const parsed = CheckoutBody.safeParse(req.body);
   if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
-  return notYet(reply, 'Milestone 1: checkout');
+  if (!req.headers["idempotency-key"]) {
+      return reply.code(400).send({error: "Idempotency-Key required"})
+  }
+  const menuItems = [...new Set(parsed.data.items.map((i) => i.menuItemId))];
+  const res = await pool.query<MenuItem>('SELECT * from menu_items where id = ANY($1)', [menuItems])
+  let total = 0
+  for (let i of res.rows) {
+    let item = parsed.data.items.find((l) => l.menuItemId == i.id)
+    if (!i.stock || !item) {
+      total = 0
+      return reply.code(400).send({error: `${i.name} is not in stock`})
+    }
+    total  = total + (Number(item.quantity) * Number(i.price_minor))
+  }
+
+
+  const expiryTime = new Date(new Date().getTime() + 15 *60_000)
+
+  const insertRes = await pool.query(
+    `INSERT INTO orders (customer_id, restaurant_id, status, total_minor, delivery_point, idempotency_key, expires_at)
+      VALUES($1, $2, $3, $4, $5, $6, $7)`, [parsed.data.customerId, parsed.data.restaurantId, "pending_payment", total, new Geolocation(parsed.data.deliveryPoint.lat, parsed.data.deliveryPoint.lng),
+  req.headers["idempotency-key"], expiryTime]);
+
+
+
 });
 
 /**
