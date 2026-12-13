@@ -8,7 +8,7 @@
 import Fastify, { type FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { config } from '../lib/config.js';
-import { pool } from '../lib/db.js';
+import { pool, withTx } from '../lib/db.js';
 import { createLogger } from '../lib/logger.js';
 import { MenuItem } from '../lib/types.js';
 
@@ -64,11 +64,12 @@ app.post('/checkout', async (req, reply) => {
       return reply.code(400).send({error: "Idempotency-Key required"})
   }
   const menuItems = [...new Set(parsed.data.items.map((i) => i.menuItemId))];
+
   const res = await pool.query<MenuItem>('SELECT * from menu_items where id = ANY($1)', [menuItems])
   let total = 0
   for (let i of res.rows) {
     let item = parsed.data.items.find((l) => l.menuItemId == i.id)
-    if (!i.stock || !item) {
+    if (i.stock > 0 || !item) {
       total = 0
       return reply.code(400).send({error: `${i.name} is not in stock`})
     }
@@ -76,16 +77,23 @@ app.post('/checkout', async (req, reply) => {
   }
 
 
-  const expiryTime = new Date(new Date().getTime() + 15 *60_000)
+  const expiryTime = new Date(new Date().getTime() + 15 * 60_000)
 
+  withTx(orderPaymentTxn, expiryTime, total, req.headers["idempotency-key"])
+
+
+
+  return reply.code(201).send({success: true})
+});
+
+async function orderPaymentTxn(data, expiryTime, total, idempotency_key) {
   const insertRes = await pool.query(
     `INSERT INTO orders (customer_id, restaurant_id, status, total_minor, delivery_point, idempotency_key, expires_at)
-      VALUES($1, $2, $3, $4, $5, $6, $7)`, [parsed.data.customerId, parsed.data.restaurantId, "pending_payment", total, new Geolocation(parsed.data.deliveryPoint.lat, parsed.data.deliveryPoint.lng),
-  req.headers["idempotency-key"], expiryTime]);
+      VALUES($1, $2, $3, $4, $5, $6, $7)`, [data.customerId, data.restaurantId, "pending_payment", total,
+    ST_SetSRID(ST_MakePoint(data.deliveryPoint.lng, data.deliveryPoint.lat)),idempotency_key
+    , expiryTime]);
 
-
-
-});
+}
 
 /**
  * POST /webhooks/payments   header: x-signature
