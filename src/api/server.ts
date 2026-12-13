@@ -12,6 +12,7 @@ import { pool, withTx } from "../lib/db.js";
 import { createLogger } from "../lib/logger.js";
 import { MenuItem } from "../lib/types.js";
 import pg from "pg";
+import opchcuid from "../lib/id.js";
 
 const log = createLogger("api");
 const app = Fastify({ logger: false });
@@ -76,6 +77,7 @@ app.post("/checkout", async (req, reply) => {
   if (!req.headers["idempotency-key"]) {
     return reply.code(400).send({ error: "Idempotency-Key required" });
   }
+  const itemPriceMap= new Map<number, number>()
   const menuItems = [...new Set(parsed.data.items.map((i) => i.menuItemId))];
 
   const res = await pool.query<MenuItem>(
@@ -87,6 +89,9 @@ app.post("/checkout", async (req, reply) => {
     let item = parsed.data.items.find((l) => l.menuItemId == i.id);
     if (i.stock <= 0 || !item) {
       total = 0;
+      if (!itemPriceMap.has(i.id)) {
+        itemPriceMap.set(i.id, item?.quantity ?? 0)
+      }
       return reply.code(400).send({ error: `${i.name} is not in stock` });
     }
     total = total + Number(item.quantity) * Number(i.price_minor);
@@ -101,6 +106,7 @@ app.post("/checkout", async (req, reply) => {
       expiryTime,
       total,
       req.headers["idempotency-key"] as string,
+      itemPriceMap
     ),
   );
 
@@ -113,8 +119,11 @@ async function orderPaymentTxn(
   expiryTime: Date,
   total: number,
   idempotency_key: string,
+  itemPriceMap
 ) {
-  const insertRes = await client.query(
+  const ref = opchcuid("ref", 7)
+  const providerRef = opchcuid("pro", 7)
+  const orderInsert = await client.query(
     `INSERT INTO orders (customer_id, restaurant_id, status, total_minor, delivery_point, idempotency_key, expires_at)
       VALUES($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($5, $6), 4326)::geography, $7, $8) RETURNING id`,
     [
@@ -128,6 +137,28 @@ async function orderPaymentTxn(
       expiryTime,
     ],
   );
+
+  const orderId = orderInsert.rows[0]
+
+  for (let d of data.items) {
+    client.query(
+      `
+        INSERT INTO order_items (order_id, menu_item_id, quantity, unit_price_minor)
+        VALUES($1, $2, $3, $4)
+      `,
+     [ orderId, d.menuItemId,d.quantity, itemPriceMap.get(d.menuItemId)],
+    );
+  }
+
+  client.query(
+    `
+
+    INSET INTO payments (order_id, reference, provider_txn_id, amount_minor)
+    VALUES($1, $2, $3, $4)
+    `, [
+      orderId,ref,providerRef, total
+    ]
+  )
 }
 
 /**
