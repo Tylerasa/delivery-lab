@@ -37,9 +37,69 @@ export async function handlePaymentSucceeded(
   client: pg.PoolClient,
   data: { reference: string; amount: number; currency: string },
 ): Promise<void> {
-  void client;
-  void data;
-  throw new Error('TODO(you): handlePaymentSucceeded is not implemented yet');
+  // 1. Load and lock the payment so two callers can't process it at once.
+  const { rows } = await client.query<{
+    order_id: number;
+    amount_minor: number;
+    currency: string;
+    status: string;
+  }>(
+    `SELECT order_id, amount_minor, currency, status
+       FROM payments WHERE reference = $1 FOR UPDATE`,
+    [data.reference],
+  );
+  const payment = rows[0];
+  if (!payment) {
+    log.warn({ reference: data.reference }, 'unknown reference, ignoring');
+    return;
+  }
+
+  // 2. The provider must have charged exactly what we asked for.
+  if (
+    Number(data.amount) !== Number(payment.amount_minor) ||
+    data.currency !== payment.currency
+  ) {
+    await client.query(
+      `UPDATE payments SET status = 'flagged', updated_at = now()
+         WHERE reference = $1 AND status = 'pending'`,
+      [data.reference],
+    );
+    log.error(
+      { reference: data.reference, expected: payment.amount_minor, got: data.amount },
+      'amount/currency mismatch, flagged (not fulfilled)',
+    );
+    return;
+  }
+
+  // 3. Mark the payment paid (only from pending -> idempotent).
+  await client.query(
+    `UPDATE payments SET status = 'paid', updated_at = now()
+       WHERE reference = $1 AND status = 'pending'`,
+    [data.reference],
+  );
+
+  // 4. Move the order to paid (only from pending_payment -> idempotent).
+  const orderUpd = await client.query<{ restaurant_id: number }>(
+    `UPDATE orders SET status = 'paid', updated_at = now()
+       WHERE id = $1 AND status = 'pending_payment'
+       RETURNING restaurant_id`,
+    [payment.order_id],
+  );
+
+  // 5. Only on the real transition do we write the outbox row, exactly once.
+  //    That's why the restaurant never gets the order twice.
+  if (orderUpd.rowCount === 1) {
+    await client.query(
+      `INSERT INTO outbox (topic, payload) VALUES ('order.paid', $1)`,
+      [
+        JSON.stringify({
+          orderId: payment.order_id,
+          restaurantId: orderUpd.rows[0].restaurant_id,
+        }),
+      ],
+    );
+    log.info({ orderId: payment.order_id, reference: data.reference }, 'order paid');
+  }
 }
 
 async function processEvent(client: pg.PoolClient, event: PaymentEvent) {

@@ -3,7 +3,7 @@ export type MenuItem = {
   restaurant_id: number,
   name:  string,
   price_minor: number,
-  stock: any,
+  stock: number | null,
   available: boolean,
   updated_at: Date
 }
